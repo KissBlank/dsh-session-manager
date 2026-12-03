@@ -3,8 +3,8 @@
  *
  * Loads the real `lib/client.js` with a tiny React shim, a fake Cordis context
  * and a fake `fetch`, then checks:
- *   - the five slot registrations (menu row, single dialog, main gate, sidebar
- *     icon, console overlay) land with the expected ids and orders,
+ *   - the four slot registrations (menu row, single dialog, main page, sidebar
+ *     icon) land with the expected ids and orders,
  *   - `inventory()` and `purgeMany()` talk to the Host the way the Host half
  *     expects, including per-Session failure collection and one final refresh,
  *   - the query/sort/archive helpers behave,
@@ -68,7 +68,7 @@ function patchForTest(source) {
   const marker = 'name: NS,'
   const at = source.indexOf(marker)
   if (at < 0) throw new Error('the plugin return object moved; update the smoke test')
-  const seam = '__test: { ConsoleConfirm, ConsolePage, ConsoleRowView, PurgeMenuItem, PurgeOverlay, PurgeDialog, ConsoleOverlay, buildRows, sortRows, matchesQuery, countByTab, reuseRows, relativeTime, readPrefs, writePrefs },\n\t\t\t'
+  const seam = '__test: { ConsoleConfirm, ConsolePage, ConsoleRowView, PurgeMenuItem, PurgeOverlay, PurgeDialog, buildRows, sortRows, matchesQuery, countByTab, reuseRows, relativeTime, readPrefs, writePrefs },\n\t\t\t'
   return source.slice(0, at) + seam + source.slice(at)
 }
 
@@ -151,18 +151,17 @@ const menu = find((entry) => entry.options.id === 'session-manager.menu')
 const single = find((entry) => entry.options.id === 'session-manager.overlay' && entry.options.order === 60)
 const gate = find((entry) => entry.slot === 'main')
 const icon = find((entry) => entry.slot === 'sidebar.panellist')
-const consoleEntry = find((entry) => entry.options.id === 'session-manager.console')
 
 check('menu row registered after the Host rows', menu !== undefined && menu.options.order === 500 && menu.slot === 'sidebar.workspaces.session.menu.item')
 check('single dialog registered in shell.overlay', single !== undefined)
 check('main gate registered for the sidebar id', gate !== undefined && gate.options.key === 'session-console')
 check('sidebar icon registered', icon !== undefined && icon.options.id === 'session-console' && icon.options.order === 5 && typeof icon.options.label === 'function')
-check('console overlay registered', consoleEntry !== undefined && consoleEntry.options.order === 70 && consoleEntry.slot === 'shell.overlay')
+check('the console page injects its api into the main entry', typeof gate.options.inject === 'function' && typeof gate.options.inject().consoleApi === 'object')
 check('dictionaries registered for zh and en', dictionaries.length === 1 && dictionaries[0].dicts.zh !== undefined && dictionaries[0].dicts.en !== undefined)
 check('the menu row and the console share one store', typeof menu.options.inject === 'function' && typeof menu.options.inject === 'function')
 check('the console panel glyph is the drawn icon', icon !== undefined && icon.component !== undefined)
-check('the console gate renders nothing', gate.component({}) === null)
-check('the stylesheet reached the document head', styleTag !== null && /spc-panel/.test(styleTag.textContent))
+check('no console overlay is registered', find((entry) => entry.options.id === 'session-manager.console') === undefined)
+check('the stylesheet reached the document head', styleTag !== null && /spc-page/.test(styleTag.textContent))
 
 /* ---------------------------------------------------------------- helpers */
 
@@ -243,7 +242,7 @@ global.fetch = async (url, init) => {
   return fetchImpl(url, init)
 }
 
-const consoleFace = consoleEntry.options.inject()
+const consoleFace = gate.options.inject()
 const consoleApi = consoleFace.consoleApi
 check('console api exposes its five calls', ['close', 'unarchive', 'purgeMany', 'inventory', 'upkeep'].every((key) => typeof consoleApi[key] === 'function'))
 
@@ -253,7 +252,6 @@ const listProps = {
   useSessions: (selector) => selector(emptyList),
   useWorkspaces: (selector) => selector(emptyWorkspaces),
   useSessionStatus: (selector) => selector(new Map()),
-  usePanelInfo: (selector) => selector({ activePanelId: 'session-console' }),
 }
 
 /* ---------------------------------------------------------------- render */
@@ -294,19 +292,15 @@ function renderComponent(component, props, force = [], override = new Map()) {
   return component(props)
 }
 
-const inactive = renderComponent(consoleEntry.component, { ...listProps, usePanelInfo: (selector) => selector({ activePanelId: 'plugins' }) })
-check('the console stays closed on other panels', inactive === null)
-
 const populatedProps = {
   t,
   consoleApi: {},
   useSessions: (selector) => selector(list),
   useWorkspaces: (selector) => selector(workspaces),
   useSessionStatus: (selector) => selector(statuses),
-  usePanelInfo: (selector) => selector({ activePanelId: 'session-console' }),
 }
 
-const consoleTree = renderComponent(consoleEntry.component, populatedProps)
+const consoleTree = renderComponent(gate.component, populatedProps)
 const consoleRead = collect(consoleTree)
 const consoleText = consoleRead.texts.join(' ')
 check('the console renders its title', consoleText.includes('console.title'))
@@ -324,7 +318,7 @@ const dialogBefore = consoleRead.elements.filter((node) => node.props.className 
 check('no confirmation is open by default', dialogBefore.length === 0)
 
 storage.set('session-manager.console.v1', JSON.stringify({ tab: 'archived', sort: 'activity' }))
-const emptyRead = collect(renderComponent(consoleEntry.component, listProps))
+const emptyRead = collect(renderComponent(gate.component, listProps))
 check('the archived tab has its own empty state', emptyRead.texts.includes('console.empty.archived'))
 check('the header checkbox is disabled without rows', emptyRead.elements.some((node) => node.type === 'input' && node.props.type === 'checkbox' && node.props.disabled === true))
 storage.clear()
@@ -362,14 +356,14 @@ const bulkProps = {
 let bulkIndex = -1
 for (let index = 0; index < 24 && bulkIndex < 0; index += 1) {
   try {
-    const probe = collect(renderComponent(consoleEntry.component, bulkProps, [], new Map([[index, new Set(['session-a'])]])))
+    const probe = collect(renderComponent(gate.component, bulkProps, [], new Map([[index, new Set(['session-a'])]])))
     if (probe.texts.includes('console.bulkPurge')) bulkIndex = index
   } catch {
     // Overriding an unrelated state can break the render; that slot is not the selection.
   }
 }
 if (bulkIndex >= 0) {
-  const bulkRead = collect(renderComponent(consoleEntry.component, bulkProps, [], new Map([[bulkIndex, new Set(['session-a'])]])))
+  const bulkRead = collect(renderComponent(gate.component, bulkProps, [], new Map([[bulkIndex, new Set(['session-a'])]])))
   const bulkButton = bulkRead.elements.find((node) => node.type === 'button' && node.props.className === 'sp-button sp-button-sm sp-danger sp-danger-solid')
   check('the bulk delete uses the same filled red treatment as the dialogs', bulkButton !== undefined)
 } else {
@@ -380,7 +374,7 @@ if (bulkIndex >= 0) {
 let menuIndex = -1
 for (let index = 0; index < 24 && menuIndex < 0; index += 1) {
   try {
-    const probe = collect(renderComponent(consoleEntry.component, populatedProps, [index]))
+    const probe = collect(renderComponent(gate.component, populatedProps, [index]))
     if (probe.elements.some((node) => node.props.className === 'spc-more-menu')) menuIndex = index
   } catch {
     // Forcing an unrelated state can break the render; that slot is not the menu.
@@ -400,7 +394,7 @@ const upkeepProps = {
 }
 let upkeepClick = null
 if (menuIndex >= 0) {
-  const upkeepRead = collect(renderComponent(consoleEntry.component, upkeepProps, [menuIndex]))
+  const upkeepRead = collect(renderComponent(gate.component, upkeepProps, [menuIndex]))
   check('the housekeeping menu opens', upkeepRead.elements.some((node) => node.props.className === 'spc-more-menu'))
   check('the housekeeping menu lists every sweep', upkeepRead.texts.includes('console.more.cache') && upkeepRead.texts.includes('console.more.directories') && upkeepRead.texts.includes('console.more.backups'))
   const items = upkeepRead.elements.filter((node) => node.type === 'button' && node.props.role === 'menuitem')
