@@ -109,7 +109,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            echo "::notice::release $GITHUB_REF_NAME already exists; skipping"
+            # A release can be left as a draft, for example after its tag was
+            # deleted and pushed again: it then exists for the token but stays
+            # invisible to everyone else. Promote it instead of skipping.
+            gh release edit "$GITHUB_REF_NAME" --draft=false || true
+            echo "::notice::release $GITHUB_REF_NAME already exists; published if it was a draft"
             exit 0
           fi
           version="${GITHUB_REF_NAME#v}"
