@@ -68,7 +68,7 @@ function patchForTest(source) {
   const marker = 'name: NS,'
   const at = source.indexOf(marker)
   if (at < 0) throw new Error('the plugin return object moved; update the smoke test')
-  const seam = '__test: { ConsoleConfirm, ConsolePage, ConsoleRowView, PurgeMenuItem, PurgeOverlay, PurgeDialog, ConsoleOverlay, buildRows, sortRows, matchesQuery, countByTab, relativeTime, readPrefs, writePrefs },\n\t\t\t'
+  const seam = '__test: { ConsoleConfirm, ConsolePage, ConsoleRowView, PurgeMenuItem, PurgeOverlay, PurgeDialog, ConsoleOverlay, buildRows, sortRows, matchesQuery, countByTab, reuseRows, relativeTime, readPrefs, writePrefs },\n\t\t\t'
   return source.slice(0, at) + seam + source.slice(at)
 }
 
@@ -204,6 +204,18 @@ check('counts split archived from active', JSON.stringify(test.countByTab(rows, 
 check('counts follow the search', JSON.stringify(test.countByTab(rows, 'beta')) === JSON.stringify({ all: 1, active: 0, archived: 1 }))
 check('activity sort is newest first', test.sortRows(rows, 'activity')[0].id === 'session-a')
 check('creation sort uses the Host time', test.sortRows(rows, 'created')[0].id === 'session-b')
+
+/* ------------------------------------------------------------ row reuse */
+
+const rowCache = new Map()
+const reused = test.reuseRows(rowCache, rows)
+check('a rebuild reuses unchanged rows', reused.every((row, index) => row === rows[index]))
+const renamed = test.reuseRows(rowCache, rows.map((row) => (row.id === 'session-a' ? { ...row, title: 'Renamed' } : row)))
+check('a changed row is rebuilt', renamed[0] !== reused[0] && renamed[0].title === 'Renamed' && renamed[1] === reused[1])
+const shrinking = new Map()
+test.reuseRows(shrinking, rows)
+test.reuseRows(shrinking, rows.slice(0, 2))
+check('a removed row leaves the row cache', shrinking.size === 2 && shrinking.has('session-a') && !shrinking.has('session-d'))
 
 check('recent activity reads as just now', test.relativeTime(t, Date.now() - 5_000) === 'time.justNow')
 check('minutes bucket', test.relativeTime(t, Date.now() - 5 * 60_000).startsWith('time.minutes'))
