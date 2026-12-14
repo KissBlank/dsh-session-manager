@@ -2,7 +2,20 @@
 
 本文件记录每个版本的改动。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
-> 目前只支持 `dsh >= 0.2.0-rc.1 < 0.3.0-0`（见 `package.json` 的 `engines`）。依赖宿主内部形状的地方与发版流程见 `RELEASE.md`，DSH 升级后请先跑冒烟测试。
+> 目前支持 `dsh >= 0.2.0-rc.1`，**不设版本上限**（见 `package.json` 的 `engines`），已在 `0.3.0-rc.2` 上实测。依赖宿主内部形状的地方与发版流程见 `RELEASE.md`，DSH 升级后请先跑冒烟测试。
+
+## [1.0.10] - 2026-12-14
+
+### 兼容
+
+- **支持 DSH 0.3.0 及以后**：`engines.dsh` 从 `>=0.2.0-rc.1 <0.3.0-0` 改为 `>=0.2.0-rc.1`，**去掉版本上限**。此前 0.3.x 被上界排除，整个 bundle 在插件管理器里被判为 `incompatible-version`，侧栏入口与四个槽位都不再注册；现在照常加载，将来的 0.4、0.5 也不必再改这一行。
+- 为什么不再设上界：本插件对宿主只做"读到就用、读不到就降级"的访问（见下条与 README 的兼容说明），宿主改形状时最坏结果是某一项清扫返回 `projection-cache-unavailable` 之类的降级码，而不是崩溃；上界反而会在每次 DSH 小版本升级时把插件整个关掉，代价远大于收益。
+- 逐项复核了 0.3.0-rc.2 里插件用到的宿主接口，**形状全部未变**，无需改代码：`sessions.store` 条目的 `detach()`、`sessionProjectionCache.table` 的 `keys()`/`delete()`、`workspaceRegistry` 的 `archivedSessionIds`/`pinnedSessionIds`/`detachSession()`/`unarchiveSession()`/`unpinSession()`、`sessionPersistence.root`/`list()`/`flush()`、`sessionQuery.listSessions()`，以及客户端的四个槽位（`sidebar.workspaces.session.menu.item`、`main`、`sidebar.panellist`、`shell.overlay`）、`ctx.locale`、`uiWorkspace`、`layout.selectPanel`。
+- 0.3.0 的三个升级项（移除 rewind 包、Computer use 转内置、CUA 原生产物清理）与 0.2.3 各项（list 槽位 `[data-slot-item]` 包裹、`useTheme` 标准 prop、`engines` 之外无相关改动）均不触及本插件。
+
+### 测试
+
+- 宿主冒烟 76 项、客户端冒烟 118 项，在 0.3.0-rc.2 上全部通过。
 
 ## [1.0.9] - 2026-12-04
 
