@@ -26,6 +26,12 @@ const CLIENT = path.join(__dirname, '..', 'lib', 'client.js')
 const raw = fs.readFileSync(CLIENT, 'utf8')
 
 let failures = 0
+let suiteFinished = false
+process.on('beforeExit', () => {
+  if (suiteFinished) return
+  console.log('FAIL harness exited before the async test suite finished')
+  process.exitCode = 1
+})
 function check(label, condition, detail) {
   if (condition) {
     console.log(`ok   ${label}`)
@@ -68,7 +74,7 @@ function patchForTest(source) {
   const marker = 'name: NS,'
   const at = source.indexOf(marker)
   if (at < 0) throw new Error('the plugin return object moved; update the smoke test')
-  const seam = '__test: { ConsoleConfirm, ConsolePage, ConsoleRowView, PurgeMenuItem, PurgeOverlay, PurgeDialog, buildRows, sortRows, matchesQuery, countByTab, reuseRows, relativeTime, readPrefs, writePrefs },\n\t\t\t'
+  const seam = '__test: { ConsoleConfirm, ConsolePage, ConsoleRowView, ConsoleProgress, PurgeMenuItem, PurgeOverlay, PurgeDialog, buildRows, sortRows, matchesQuery, countByTab, reuseRows, relativeTime, readPrefs, writePrefs, errorText, fetchWithTimeout, useStore, closingHook, selectSessionSlice, selectWorkspaceSlice, selectStatusSlice, sameSessionsSlice, sameWorkspaceSlice, sameStatuses },' + '\n' + '\t\t\t'
   return source.slice(0, at) + seam + source.slice(at)
 }
 
@@ -539,23 +545,29 @@ check('the overlay injects the console api', typeof overlayFace.consoleApi === '
   })
   services.set('uiWorkspace', { async archiveSession() {}, async unarchiveSession() {} })
 
-  let step = 0
-  fetchImpl = async () => {
-    step += 1
-    if (step === 1) return { ok: true, status: 200, json: async () => ({ ok: true, leftovers: [] }) }
-    if (step === 2) return { ok: true, status: 200, json: async () => ({ ok: true, leftovers: ['C:/x/session-c'] }) }
-    return { ok: false, status: 500, json: async () => ({ ok: false, message: 'disk is busy' }) }
-  }
+  fetchImpl = async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      ok: true,
+      results: [
+        { ok: true, sessionId: 'session-a', leftovers: [] },
+        { ok: true, sessionId: 'session-b', leftovers: ['C:/x/session-b'] },
+        { ok: false, sessionId: 'session-c', error: 'disk is busy' },
+      ],
+    }),
+  })
+  const beforePurgeCalls = calls.length
   const progress = []
   const result = await consoleApi.purgeMany(['session-a', 'session-b', 'session-c'], (info) => progress.push(info))
   check('purgeMany reports each Session', progress.length === 3 && progress[0].index === 1 && progress[2].index === 3)
   check('purgeMany collects the failing Session', result.failures.length === 1 && result.failures[0].sessionId === 'session-c')
-  check('purgeMany surfaces the Host message', /disk is busy/.test(result.failures[0].message), result.failures[0].message)
-  check('purgeMany records that the failed row was left archived', result.failures[0].archived === true, JSON.stringify(result.failures[0]))
+  check('purgeMany surfaces the Host message', result.failures.length === 1 && /disk is busy/.test(result.failures[0].message), JSON.stringify(result.failures))
+  check('purgeMany records that the failed row was left archived', result.failures.length === 1 && result.failures[0].archived === true, JSON.stringify(result.failures))
   check('purgeMany counts the rows that left files behind', result.incomplete === 1, JSON.stringify(result))
   check('purgeMany drops the deleted row locally', removals === 2, String(removals))
   check('purgeMany refreshes the shared list once', refreshes === 1, String(refreshes))
-  check('purgeMany posted JSON bodies', calls.at(-1).init.method === 'POST' && calls.at(-1).init.body === '{"sessionId":"session-c"}')
+  check('purgeMany posts one batched sessionIds body instead of serial per-row requests', calls.length - beforePurgeCalls === 1 && calls.at(-1).init.method === 'POST' && calls.at(-1).init.body === '{"sessionIds":["session-a","session-b","session-c"]}', JSON.stringify(calls.slice(beforePurgeCalls).map((c) => c.init.body)))
 
   let selected = 'unchanged'
   services.set('layout', { selectPanel: (id) => { selected = id } })
@@ -612,15 +624,300 @@ check('the overlay injects the console api', typeof overlayFace.consoleApi === '
   await consoleApi.unarchive('session-d')
   check('unarchive prefers the uiWorkspace service', unarchived === 'session-d', unarchived)
 
+  /* ------------------------------------------------ client regressions */
+
+  // C1: batch protocol — chunk size cap, bounded archive concurrency, per-row outcomes.
+  {
+    const batchIds = Array.from({ length: 205 }, (_, index) => `session-chunk-${index}`)
+    let inFlightArchives = 0
+    let maxInFlightArchives = 0
+    const archivedOnClient = []
+    services.set('uiWorkspace', {
+      async archiveSession(id, opts) {
+        inFlightArchives += 1
+        maxInFlightArchives = Math.max(maxInFlightArchives, inFlightArchives)
+        await new Promise((resolveWait) => setTimeout(resolveWait, 5))
+        if (opts?.stopActivity !== true) throw new Error('missing stopActivity')
+        archivedOnClient.push(id)
+        inFlightArchives -= 1
+      },
+      async unarchiveSession() {},
+    })
+    let removeCount = 0
+    let refreshCount = 0
+    services.set('sessions', {
+      handleSessionRemoved() { removeCount += 1 },
+      async refresh() { refreshCount += 1 },
+    })
+    const batchBodies = []
+    fetchImpl = async (url, init) => {
+      const parsed = JSON.parse(init.body)
+      batchBodies.push(parsed)
+      const chunk = parsed.sessionIds
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          results: chunk.map((id) => (id === 'session-chunk-3'
+            ? { ok: false, sessionId: id, error: 'locked by peer' }
+            : { ok: true, sessionId: id, leftovers: id === 'session-chunk-150' ? ['x'] : [] })),
+        }),
+      }
+    }
+    const chunkProgress = []
+    const chunkResult = await consoleApi.purgeMany(batchIds, (info) => chunkProgress.push(info))
+    check('C1 sends ceil(n/100) batch requests instead of one per row', batchBodies.length === 3 && batchBodies[0].sessionIds.length === 100 && batchBodies[1].sessionIds.length === 100 && batchBodies[2].sessionIds.length === 5, JSON.stringify(batchBodies.map((b) => b.sessionIds?.length)))
+    check('C1 bounds client-side archive concurrency and passes stopActivity', archivedOnClient.length === 205 && maxInFlightArchives > 1 && maxInFlightArchives <= 4, String(maxInFlightArchives))
+    check('C1 maps per-Session errors and incomplete counts from batch results', chunkResult.failures.length === 1 && chunkResult.failures[0].sessionId === 'session-chunk-3' && chunkResult.failures[0].message === 'locked by peer' && chunkResult.failures[0].archived === true && chunkResult.incomplete === 1 && chunkResult.deleted === 204 && chunkResult.cancelled === false, JSON.stringify(chunkResult))
+    check('C1 removes deleted rows locally and refreshes once for the whole batch', removeCount === 204 && refreshCount === 1, JSON.stringify({ removeCount, refreshCount }))
+    check('C1 reports progress for every row', chunkProgress.length === 205 && chunkProgress[0].index === 1 && chunkProgress[204].index === 205)
+  }
+
+  // C2: whole-chunk HTTP failure continues with later chunks; external cancel aborts cleanly.
+  {
+    services.set('uiWorkspace', { async archiveSession() {}, async unarchiveSession() {} })
+    let removeCount = 0
+    let refreshCount = 0
+    services.set('sessions', {
+      handleSessionRemoved() { removeCount += 1 },
+      async refresh() { refreshCount += 1 },
+    })
+    const seen = []
+    fetchImpl = async (url, init) => {
+      const chunk = JSON.parse(init.body).sessionIds
+      seen.push(chunk)
+      if (chunk[0] === 'session-http-0') {
+        return { ok: false, status: 503, json: async () => ({ ok: false, message: 'host busy' }) }
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, results: chunk.map((id) => ({ ok: true, sessionId: id, leftovers: [] })) }) }
+    }
+    const ids = Array.from({ length: 105 }, (_, index) => `session-http-${index}`)
+    const r = await consoleApi.purgeMany(ids)
+    check('C2 a failed chunk marks its rows failed with the Host message and still runs the next chunk', seen.length === 2 && r.failures.length === 100 && r.failures.every((f) => f.message === 'host busy') && r.deleted === 5 && removeCount === 5 && refreshCount === 1, JSON.stringify({ chunks: seen.length, failures: r.failures.length, deleted: r.deleted }))
+
+    const controller = new AbortController()
+    fetchImpl = (url, init) => new Promise((resolveFetch, rejectFetch) => {
+      const timer = setTimeout(() => {
+        init.signal?.removeEventListener('abort', onAbort)
+        resolveFetch({ ok: true, status: 200, json: async () => ({ ok: true, results: [] }) })
+      }, 5000)
+      const onAbort = () => {
+        clearTimeout(timer)
+        rejectFetch(init.signal?.reason || Object.assign(new Error('aborted'), { name: 'AbortError' }))
+      }
+      if (init.signal?.aborted) onAbort()
+      else init.signal?.addEventListener('abort', onAbort, { once: true })
+    })
+    const pending = consoleApi.purgeMany(['session-cancel-a', 'session-cancel-b'], undefined, { signal: controller.signal })
+    setTimeout(() => controller.abort(), 20)
+    const cancelledResult = await pending
+    check('C2 external abort cancels purgeMany cleanly instead of reporting failures', cancelledResult.cancelled === true && cancelledResult.failures.length === 0, JSON.stringify(cancelledResult))
+  }
+
+  // C3: timeouts and error mapping.
+  {
+    fetchImpl = (url, init) => new Promise((resolveFetch, rejectFetch) => {
+      init.signal?.addEventListener('abort', () => rejectFetch(init.signal.reason || Object.assign(new Error('aborted'), { name: 'AbortError' })), { once: true })
+    })
+    let timedOut = null
+    const startedAt = Date.now()
+    try {
+      await test.fetchWithTimeout('/slow', {}, 40)
+    } catch (error) {
+      timedOut = error
+    }
+    check('C3 a hung request rejects at its deadline', timedOut !== null && Date.now() - startedAt < 2000, String(timedOut && timedOut.message))
+    check('C3 timeout and network errors map to localized error keys', test.errorText(t, timedOut) === 'error.timeout' && test.errorText(t, Object.assign(new Error('aborted'), { name: 'AbortError' })) === 'error.timeout' && test.errorText(t, new Error('Failed to fetch')) === 'error.network' && test.errorText(t, new Error('disk is busy')) === 'disk is busy', test.errorText(t, timedOut))
+    fetchImpl = async () => ({ ok: true, status: 200, json: async () => ({ ok: true, sessions: [] }) })
+    await consoleApi.inventory()
+    check('C3 inventory requests carry an AbortSignal for timeout protection', calls.at(-1).init.signal !== undefined && typeof calls.at(-1).init.signal.aborted === 'boolean')
+  }
+
+  // C4: ConsoleProgress exposes a Cancel action and traps Tab among enabled buttons.
+  {
+    let cancels = 0
+    const progressTree = renderComponent(test.ConsoleProgress, {
+      t,
+      progress: { index: 2, total: 5, sessionId: 'session-a', title: 'Alpha', cancelling: false },
+      onCancel: () => { cancels += 1 },
+    })
+    const progressRead = collect(progressTree)
+    const cancelBtn = progressRead.elements.find((node) => node.type === 'button')
+    check('C4 progress overlay renders an enabled Cancel button', cancelBtn !== undefined && cancelBtn.props.disabled === false && progressRead.texts.includes('dialog.cancel'))
+    cancelBtn.props.onClick()
+    check('C4 clicking Cancel invokes onCancel', cancels === 1)
+
+    const cancellingRead = collect(renderComponent(test.ConsoleProgress, {
+      t,
+      progress: { index: 2, total: 5, sessionId: 'session-a', cancelling: true },
+      onCancel: () => { cancels += 1 },
+    }))
+    const cancellingBtn = cancellingRead.elements.find((node) => node.type === 'button')
+    check('C4 cancel button disables itself and shows cancelling text after click', cancellingBtn.props.disabled === true && cancellingRead.texts.includes('console.progress.cancelling'))
+
+    const dialogNode = progressRead.elements.find((node) => node.props.className === 'sp-dialog spc-progress')
+    const makeFocusable = (name) => ({ name, focus() { global.document.activeElement = this } })
+    const b1 = makeFocusable('b1')
+    const b2 = makeFocusable('b2')
+    global.document.activeElement = b2
+    dialogNode.props.onKeyDown({ key: 'Tab', shiftKey: false, preventDefault() {}, currentTarget: { querySelectorAll: () => [b1, b2] } })
+    check('C4 Tab from the last button wraps to the first', global.document.activeElement === b1)
+    dialogNode.props.onKeyDown({ key: 'Tab', shiftKey: true, preventDefault() {}, currentTarget: { querySelectorAll: () => [b1, b2] } })
+    check('C4 Shift+Tab from the first button wraps to the last', global.document.activeElement === b2)
+    global.document.activeElement = null
+  }
+
+  // C5: PurgeMenuItem always calls the same number of hooks (closingHook is unconditional).
+  {
+    let refCalls = 0
+    const originalUseRef = React.useRef
+    React.useRef = (initial) => { refCalls += 1; return originalUseRef(initial) }
+    try {
+      const store = { get: () => null, set: () => {}, subscribe: () => () => {} }
+      renderComponent(test.PurgeMenuItem, { sessionId: 'session-a', displayTitle: 'Alpha', t, store })
+      const withoutHook = refCalls
+      renderComponent(test.PurgeMenuItem, { sessionId: 'session-a', displayTitle: 'Alpha', t, store, useMenuOpenState: () => [true, () => {}] })
+      const withHook = refCalls - withoutHook
+      check('C5 PurgeMenuItem hook count is stable with or without useMenuOpenState', withHook === withoutHook, JSON.stringify({ withoutHook, withHook }))
+    } finally {
+      React.useRef = originalUseRef
+    }
+  }
+
+  // C6: useStore uses useSyncExternalStore when available and falls back otherwise.
+  {
+    const backing = { value: { phase: 'done' }, get() { return this.value }, subscribe() { return () => {} } }
+    const fallbackValue = test.useStore(backing)
+    check('C6 useStore falls back cleanly without useSyncExternalStore', fallbackValue === backing.value)
+    let subscribed = 0
+    React.useSyncExternalStore = (subscribe, getSnapshot) => { subscribed += 1; return getSnapshot() }
+    try {
+      const modernValue = test.useStore(backing)
+      check('C6 useStore delegates to useSyncExternalStore when provided by React', modernValue === backing.value && subscribed === 1)
+    } finally {
+      delete React.useSyncExternalStore
+    }
+  }
+
+  // C7: snapshot selectors and equality functions shield the console from unrelated store churn.
+  {
+    const s1 = test.selectSessionSlice({ ...list, phase: 'streaming' })
+    const s2 = test.selectSessionSlice({ ...list, phase: 'ready', byId: { ...list.byId, 'session-a': { ...list.byId['session-a'], extra: 1 } } })
+    const s3 = test.selectSessionSlice({ ...list, byId: { ...list.byId, 'session-a': { ...list.byId['session-a'], displayTitle: 'Changed' } } })
+    check('C7 session slice equality ignores unrelated fields but catches title changes', test.sameSessionsSlice(s1, s2) === true && test.sameSessionsSlice(s1, s3) === false)
+    const w1 = test.selectWorkspaceSlice(workspaces)
+    const w2 = test.selectWorkspaceSlice({ ...workspaces, pinnedSessionIds: ['session-a'] })
+    const w3 = test.selectWorkspaceSlice({ ...workspaces, archivedSessionIds: [] })
+    check('C7 workspace slice equality ignores pin-only churn but catches archive changes', test.sameWorkspaceSlice(w1, w2) === true && test.sameWorkspaceSlice(w1, w3) === false)
+    const st1 = test.sameStatuses(new Map([['session-a', { running: true }]]), new Map([['session-a', { running: true }]]))
+    const st2 = test.sameStatuses(new Map([['session-a', { running: false }]]), new Map([['session-a', { running: true }]]))
+    check('C7 status equality compares running/pending flags by value', st1 === true && st2 === false)
+
+    const equalityArgs = []
+    const slicedProps = {
+      ...populatedProps,
+      useSessions: (selector, eq) => { equalityArgs.push(typeof eq); return selector(list) },
+      useWorkspaces: (selector, eq) => { equalityArgs.push(typeof eq); return selector(workspaces) },
+      useSessionStatus: (selector, eq) => { equalityArgs.push(typeof eq); return selector(statuses) },
+    }
+    renderComponent(gate.component, slicedProps)
+    check('C7 ConsolePage subscribes with narrow selectors and equality functions', equalityArgs.length === 3 && equalityArgs.every((kind) => kind === 'function'), JSON.stringify(equalityArgs))
+  }
+
+  // C8: runUpkeep reentrancy guard; progress overlay Escape guard and Cancel button wiring.
+  {
+    let releaseUpkeep = null
+    let upkeepCount = 0
+    const slowProps = {
+      ...populatedProps,
+      consoleApi: {
+        close() {},
+        unarchive: async () => {},
+        purgeMany: async () => ({ failures: [] }),
+        inventory: async () => ({}),
+        upkeep: () => { upkeepCount += 1; return new Promise((resolveWait) => { releaseUpkeep = () => resolveWait({ removed: 0, freedBytes: 0 }) }) },
+      },
+    }
+    const openTree = renderComponent(gate.component, slowProps, [menuIndex])
+    const openItems = collect(openTree).elements.filter((node) => node.type === 'button' && node.props.role === 'menuitem')
+    openItems[0].props.onClick()
+    openItems[1].props.onClick()
+    openItems[2].props.onClick()
+    check('C8 three rapid menu clicks start only one upkeep request', upkeepCount === 1, String(upkeepCount))
+    releaseUpkeep?.()
+    await Promise.resolve()
+    await Promise.resolve()
+
+    let progressSlot = -1
+    for (let index = 0; index < 24 && progressSlot < 0; index += 1) {
+      try {
+        const probe = collect(renderComponent(gate.component, slowProps, [], new Map([[index, { index: 1, total: 2, sessionId: 'session-a', cancelling: false }]])))
+        if (probe.elements.some((node) => node.props.className === 'sp-dialog spc-progress')) progressSlot = index
+      } catch {}
+    }
+    check('C8 ConsolePage renders ConsoleProgress when progress state is active', progressSlot >= 0)
+    if (progressSlot >= 0) {
+      let closeCalls = 0
+      const closeProps = { ...slowProps, consoleApi: { ...slowProps.consoleApi, close() { closeCalls += 1 } } }
+      const progTree = renderComponent(gate.component, closeProps, [], new Map([[progressSlot, { index: 1, total: 2, sessionId: 'session-a', title: 'Alpha', cancelling: false }]]))
+      const progRead = collect(progTree)
+      check('C8 active progress overlay includes the cancel button from ConsolePage', progRead.texts.includes('dialog.cancel'))
+      const keyNode = progRead.elements.find((node) => typeof node.props.onKeyDown === 'function')
+      keyNode.props.onKeyDown({ key: 'Escape', stopPropagation() {} })
+      check('C8 Escape does not close the console while a purge is running', keyNode !== undefined && closeCalls === 0, String(closeCalls))
+      const idleTree = renderComponent(gate.component, closeProps)
+      collect(idleTree).elements.find((node) => typeof node.props.onKeyDown === 'function').props.onKeyDown({ key: 'Escape', stopPropagation() {} })
+      check('C8 Escape still closes the console when no purge is running', closeCalls === 1, String(closeCalls))
+    }
+  }
+
+  // C9: execute runs batch purge and refreshes inventory once afterwards.
+  {
+    let dialogSlot = -1
+    for (let index = 0; index < 24 && dialogSlot < 0; index += 1) {
+      try {
+        const probe = collect(renderComponent(gate.component, populatedProps, [], new Map([[index, { ids: ['session-a'] }]])))
+        if (probe.elements.some((node) => node.props.className === 'sp-dialog spc-dialog-wide')) dialogSlot = index
+      } catch {}
+    }
+    check('C9 found the confirm dialog state slot', dialogSlot >= 0)
+    if (dialogSlot >= 0) {
+      let purgeCalls = 0
+      let inventoryCalls = 0
+      const execProps = {
+        ...populatedProps,
+        consoleApi: {
+          close() {},
+          unarchive: async () => {},
+          purgeMany: async (ids, report) => {
+            purgeCalls += 1
+            report?.({ index: 1, total: ids.length, sessionId: ids[0] })
+            return { failures: [], incomplete: 0, cancelled: false, deleted: ids.length }
+          },
+          inventory: async () => { inventoryCalls += 1; return {} },
+          upkeep: async () => ({ removed: 0 }),
+        },
+      }
+      const execTree = renderComponent(gate.component, execProps, [], new Map([[dialogSlot, { ids: ['session-a'] }]]))
+      const execButton = dangerButton(collect(execTree).elements)
+      execButton.props.onClick()
+      await new Promise((resolveWait) => setTimeout(resolveWait, 20))
+      check('C9 confirming the dialog runs purgeMany and then refreshes inventory', purgeCalls === 1 && inventoryCalls === 1, JSON.stringify({ purgeCalls, inventoryCalls }))
+    }
+  }
   if (failures > 0) {
+    suiteFinished = true
     console.log(`\n${failures} check(s) failed`)
     process.exitCode = 1
     fs.rmSync(tempFile, { force: true })
     return
   }
+  suiteFinished = true
   console.log('\nall checks passed')
   fs.rmSync(tempFile, { force: true })
 })().catch((error) => {
+  suiteFinished = true
   console.log(`FAIL harness threw — ${error && error.stack ? error.stack : error}`)
   process.exitCode = 1
   fs.rmSync(tempFile, { force: true })

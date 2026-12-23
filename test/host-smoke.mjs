@@ -11,7 +11,7 @@
  * Run: node test/host-smoke.mjs
  */
 
-import { mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, writeFile, rm, symlink, readdir } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -31,24 +31,32 @@ function check(label, condition, detail) {
 
 /* ------------------------------------------------------------------ fakes */
 
-function makeRequest({ method = 'POST', headers = {}, body = '' } = {}) {
+function makeRequest({ method = 'POST', headers = {}, body = '', chunks = null, onPull = null } = {}) {
   return {
     method,
     headers,
     async *[Symbol.asyncIterator]() {
+      if (chunks !== null) {
+        for (const chunk of chunks) {
+          if (onPull) onPull()
+          yield chunk
+        }
+        return
+      }
       if (body !== '') yield Buffer.from(body, 'utf8')
     },
   }
 }
 
 function makeResponse() {
-  const response = { status: 0, headers: {}, body: '' }
+  const response = { status: 0, headers: {}, body: '', writableEnded: false }
   response.writeHead = (status, headers) => {
     response.status = status
     response.headers = headers ?? {}
   }
   response.end = (chunk) => {
     response.body = typeof chunk === 'string' ? chunk : ''
+    response.writableEnded = true
   }
   return response
 }
@@ -315,7 +323,7 @@ result = await call(purge, makeRequest({ body: JSON.stringify({ sessionId: 'sess
 check('the purge answers 200', result.response.status === 200 && result.payload.ok === true, JSON.stringify(result.payload))
 check('the purge stops activity first', registryCalls[0] === 'stop:session-manager-test', JSON.stringify(registryCalls))
 check('the purge stops activity for the descendants too', registryCalls.includes('stop:session-manager-child') && registryCalls.includes('stop:session-manager-grandchild'))
-check('the purge drops only the workspaces that listed the Session', detached.length === 2 && result.payload.workspaces === 1, JSON.stringify({ detached, workspaces: result.payload.workspaces }))
+check('the purge drops only the workspaces that listed the Session', detached.length === 1 && detached[0] === 'first:session-manager-test' && result.payload.workspaces === 1, JSON.stringify({ detached, workspaces: result.payload.workspaces }))
 check('the purge clears archive and pin ids', registryCalls.includes('unarchive:session-manager-test') && registryCalls.includes('unpin:session-manager-test'))
 check(
   'the purge clears the archive and pin sets of the whole family',
@@ -492,7 +500,7 @@ services.set('sessionPersistence', { root: '', async flush() {}, async list() { 
 result = await call(purge, makeRequest({ body: JSON.stringify({ sessionId: 'session-ghost-test' }) }))
 check(
   'an empty sessions root does not turn into the working directory',
-  result.response.status === 200 && result.payload.directories.length === 0 && result.payload.leftovers.length === 0,
+  result.response.status === 200 && result.payload.directories.length === 0 && result.payload.leftovers.length === 0 && result.payload.directoriesUnresolved === true,
   JSON.stringify(result.payload),
 )
 
@@ -552,6 +560,398 @@ check(
   JSON.stringify(result.payload),
 )
 
+/* ---------------------------------------------------- regression suite */
+
+{
+  function makeIsolatedHost() {
+    const routesIso = new Map()
+    const servicesIso = new Map()
+    const events = []
+    const ctxIso = {
+      effect(fn) {
+        const dispose = fn()
+        return typeof dispose === 'function' ? dispose : () => {}
+      },
+      get(key) { return servicesIso.get(key) },
+      webServer: {
+        register(route) {
+          routesIso.set(route.path, route)
+          return () => routesIso.delete(route.path)
+        },
+      },
+      parallel: async (event, payload) => { events.push('parallel:' + event + ':' + payload.sessionId) },
+      waterfall: async () => [],
+    }
+    host.apply(ctxIso)
+    const post = async (path, body, extra = {}) => {
+      const response = makeResponse()
+      const request = makeRequest({ body: typeof body === 'string' ? body : JSON.stringify(body), ...extra })
+      await routesIso.get(path).handler(request, response)
+      return { status: response.status, payload: response.body === '' ? undefined : JSON.parse(response.body), response }
+    }
+    return { ctx: ctxIso, services: servicesIso, routes: routesIso, events, post }
+  }
+
+  async function makeHome(label) {
+    const home = await mkdtemp(join(tmpdir(), 'sp-reg-' + label + '-'))
+    const sessionsDir = join(home, 'sessions')
+    const projDir = join(sessionsDir, '--P--')
+    const storages = join(home, 'storages')
+    await mkdir(projDir, { recursive: true })
+    await mkdir(storages, { recursive: true })
+    return { home, sessionsDir, projDir, storages }
+  }
+
+  async function seedSessionDir(projDir, id) {
+    const dir = join(projDir, id)
+    await mkdir(dir, { recursive: true })
+    await writeFile(join(dir, 'session.v4.jsonl.zstd'), 'log-' + id)
+    return dir
+  }
+
+  // R1: admission gates close before deletion; failed members keep archive/pin/workspace.
+  {
+    const env = makeIsolatedHost()
+    const { home, sessionsDir, projDir } = await makeHome('gate')
+    const okId = 'session-gate-ok'
+    const badId = 'session-gate-bad'
+    const dirOk = await seedSessionDir(projDir, okId)
+    const dirBad = await seedSessionDir(projDir, badId)
+    const archivedSet = new Set()
+    const pinnedSet = new Set([okId, badId])
+    const archiveOpts = []
+    env.services.set('workspaceRegistry', {
+      list: () => [{
+        sessionIds: [],
+        accounts: (id) => id === okId || id === badId,
+        detachSession: async (id) => { env.events.push('detach:' + id) },
+      }],
+      get archivedSessionIds() { return [...archivedSet] },
+      get pinnedSessionIds() { return [...pinnedSet] },
+      async archiveSession(id, options) { archiveOpts.push({ id, options }); env.events.push('archive:' + id); archivedSet.add(id) },
+      async stopSessionActivity() { throw new Error('private stopSessionActivity must not be preferred over ctx.parallel') },
+      async unarchiveSession(id) { env.events.push('unarchive:' + id); archivedSet.delete(id) },
+      async unpinSession(id) { env.events.push('unpin:' + id); pinnedSet.delete(id) },
+    })
+    const projCacheMap = new Map([[okId, { cached: 1 }], [badId, { cached: 1 }]])
+    env.services.set('sessionProjectionCache', {
+      table: {
+        get: (id) => projCacheMap.get(id),
+        keys: () => projCacheMap.keys(),
+        delete: async (id) => projCacheMap.delete(id),
+      },
+    })
+    await mkdir(join(home, 'storages', 'session_projcache', 'sessions'), { recursive: true })
+    const bakOk = join(home, 'storages', 'session_projcache', 'sessions', okId + '.json.bak.202601010000')
+    const bakBad = join(home, 'storages', 'session_projcache', 'sessions', badId + '.json.bak.202601010000')
+    await writeFile(bakOk, '{}')
+    await writeFile(bakBad, '{}')
+    env.services.set('sessionPersistence', {
+      root: sessionsDir,
+      capabilities: () => ({ delete: true }),
+      async flush() { env.events.push('flush') },
+      async list() { return [{ header: { id: okId } }, { header: { id: badId } }] },
+      async reserveDeletion(id) {
+        env.events.push('reserve:' + id)
+        return {
+          dir: join(projDir, id),
+          async delete() {
+            env.events.push('delete:' + id)
+            if (id === badId) throw new Error('locked by peer')
+            await rm(join(projDir, id), { recursive: true, force: true })
+          },
+          async release() { env.events.push('release:' + id) },
+        }
+      },
+    })
+    try {
+      const r = await env.post(PURGE, { sessionIds: [okId, badId] })
+      check('R1 batch purge answers 200 with per-session results', r.status === 200 && Array.isArray(r.payload.results) && r.payload.results.length === 2, JSON.stringify(r.payload))
+      const lastArchive = Math.max(env.events.indexOf('archive:' + okId), env.events.indexOf('archive:' + badId))
+      const firstDelete = env.events.indexOf('delete:' + okId)
+      check('R1 archives every member before deleting any files', lastArchive >= 0 && firstDelete > lastArchive && env.events.indexOf('flush') < firstDelete, env.events.join(','))
+      check('R1 passes stopActivity:true and stops via public ctx.parallel', archiveOpts.every((a) => a.options && a.options.stopActivity === true) && env.events.includes('parallel:workspace/session-stop:' + okId) && env.events.includes('parallel:workspace/session-stop:' + badId))
+      check('R1 removes clean member files and leaves failed member files', !existsSync(dirOk) && existsSync(dirBad))
+      check('R1 unarchives and unpins only the clean member', !archivedSet.has(okId) && archivedSet.has(badId) && !pinnedSet.has(okId) && pinnedSet.has(badId), JSON.stringify({ archivedSet: [...archivedSet], pinnedSet: [...pinnedSet] }))
+      check('R1 uses accounts() (not filtered sessionIds) and keeps failed member in its workspace', env.events.includes('detach:' + okId) && !env.events.includes('detach:' + badId), env.events.filter((e) => e.startsWith('detach:')).join(','))
+      const resOk = r.payload.results.find((x) => x.sessionId === okId)
+      const resBad = r.payload.results.find((x) => x.sessionId === badId)
+      check('R1 reports leftovers for the failed member and clean leftovers for the clean one', resOk && resBad && resOk.leftovers.length === 0 && resBad.leftovers.length > 0 && resBad.ok === true, JSON.stringify(r.payload.results))
+      check('R1 releases every deletion reservation including failed ones', env.events.includes('release:' + okId) && env.events.includes('release:' + badId))
+      check('R1 deletes projection cache and per-record backups only for clean members', !projCacheMap.has(okId) && projCacheMap.has(badId) && resOk.cacheRemoved === 1 && resBad.cacheRemoved === 0 && !existsSync(bakOk) && existsSync(bakBad), JSON.stringify({ cacheLeft: [...projCacheMap.keys()], bakOk: existsSync(bakOk), bakBad: existsSync(bakBad) }))
+    } finally {
+      await rm(home, { recursive: true, force: true })
+    }
+  }
+
+  // R2: SessionAlreadyOwnedError retry releases before sleeping; capabilities().delete=false falls back.
+  {
+    const env = makeIsolatedHost()
+    const { home, sessionsDir, projDir } = await makeHome('retry')
+    const id1 = 'session-retry-one'
+    const id2 = 'session-retry-two'
+    const dir1 = await seedSessionDir(projDir, id1)
+    const dir2 = await seedSessionDir(projDir, id2)
+    let reserves = 0
+    const seq = []
+    env.services.set('sessionPersistence', {
+      root: sessionsDir,
+      capabilities: () => ({ delete: true }),
+      async flush() {},
+      async list() { return [{ header: { id: id1 } }, { header: { id: id2 } }] },
+      async reserveDeletion(id) {
+        reserves += 1
+        seq.push('reserve')
+        const attempt = reserves
+        return {
+          dir: join(projDir, id),
+          async delete() {
+            seq.push('delete')
+            if (attempt === 1) throw Object.assign(new Error('write claim held'), { name: 'SessionAlreadyOwnedError' })
+            await rm(join(projDir, id), { recursive: true, force: true })
+          },
+          async release() { seq.push('release') },
+        }
+      },
+    })
+    try {
+      const r = await env.post(PURGE, { sessionId: id1 })
+      check('R2 retries SessionAlreadyOwnedError and succeeds', r.status === 200 && r.payload.ok === true && !existsSync(dir1), JSON.stringify(r.payload))
+      check('R2 releases the reservation before retrying', seq.join(',') === 'reserve,delete,release,reserve,delete,release', seq.join(','))
+
+      let reserveCallsWhenUnsupported = 0
+      env.services.set('sessionPersistence', {
+        root: sessionsDir,
+        capabilities: () => ({ delete: false }),
+        async flush() {},
+        async list() { return [{ header: { id: id2 } }] },
+        async reserveDeletion() { reserveCallsWhenUnsupported += 1; throw new Error('unsupported') },
+      })
+      const r2 = await env.post(PURGE, { sessionId: id2 })
+      check('R2 capabilities().delete=false uses directory fallback without calling reserveDeletion', r2.status === 200 && reserveCallsWhenUnsupported === 0 && !existsSync(dir2) && r2.payload.directories.length === 1, JSON.stringify(r2.payload))
+    } finally {
+      await rm(home, { recursive: true, force: true })
+    }
+  }
+
+  // R3: one listing per phase and one flush per batch; overlapping API batches serialize; validation.
+  {
+    const env = makeIsolatedHost()
+    const { home, sessionsDir, projDir } = await makeHome('batch')
+    const a = 'session-batch-a'
+    const b = 'session-batch-b'
+    const c = 'session-batch-c'
+    const childId = 'session-batch-child'
+    for (const id of [a, b, c, childId]) await seedSessionDir(projDir, id)
+    const headersB = [
+      { id: a }, { id: b }, { id: c },
+      { id: childId, parentSession: a, origin: 'subagent' },
+    ]
+    let listCalls = 0
+    let flushCalls = 0
+    const timeline = []
+    env.services.set('sessionQuery', { async listSessions() { listCalls += 1; return headersB.map((header) => ({ header })) } })
+    env.services.set('sessionPersistence', {
+      root: sessionsDir,
+      capabilities: () => ({ delete: true }),
+      async flush() { flushCalls += 1 },
+      async list() { return headersB.map((header) => ({ header })) },
+      async reserveDeletion(id) {
+        return {
+          dir: join(projDir, id),
+          async delete() {
+            timeline.push('start:' + id)
+            await new Promise((resolveWait) => setTimeout(resolveWait, 25))
+            await rm(join(projDir, id), { recursive: true, force: true })
+            timeline.push('end:' + id)
+          },
+          async release() {},
+        }
+      },
+    })
+    try {
+      const [r1, r2] = await Promise.all([
+        env.post(PURGE, { sessionIds: [a] }),
+        env.post(PURGE, { sessionIds: [b, c] }),
+      ])
+      check('R3 both concurrent batches succeed', r1.status === 200 && r2.status === 200, JSON.stringify([r1.status, r2.status]))
+      check('R3 lists sessions once per phase (not per member)', listCalls === 4, String(listCalls))
+      check('R3 flushes persistence once per batch', flushCalls === 2, String(flushCalls))
+      const lastEndBatch1 = Math.max(timeline.indexOf('end:' + a), timeline.indexOf('end:' + childId))
+      const firstStartBatch2 = Math.min(timeline.indexOf('start:' + b), timeline.indexOf('start:' + c))
+      check('R3 serializes overlapping batches (no interleaved deletion)', firstStartBatch2 > lastEndBatch1 && lastEndBatch1 >= 0, timeline.join(','))
+      check('R3 purged child but not unrelated sessions', !existsSync(join(projDir, a)) && !existsSync(join(projDir, childId)) && !existsSync(join(projDir, b)) && !existsSync(join(projDir, c)))
+      const emptyBatch = await env.post(PURGE, { sessionIds: [] })
+      const hugeBatch = await env.post(PURGE, { sessionIds: Array.from({ length: 101 }, (_, i) => 'session-pad-' + i) })
+      const badBatch = await env.post(PURGE, { sessionIds: ['../escape'] })
+      check('R3 rejects empty, oversized and invalid sessionIds arrays with 400', emptyBatch.status === 400 && hugeBatch.status === 400 && badBatch.status === 400)
+      const dup = await env.post(PURGE, { sessionIds: [b, b] })
+      check('R3 deduplicates repeated ids inside one batch', dup.status === 200 && dup.payload.results.length === 1 && dup.payload.results[0].sessionId === b, JSON.stringify(dup.payload))
+    } finally {
+      await rm(home, { recursive: true, force: true })
+    }
+  }
+
+  // R4: live entry release honours announcement/appending guards instead of bare detach().
+  {
+    const env = makeIsolatedHost()
+    const { home, sessionsDir, projDir } = await makeHome('live')
+    const a = 'session-live-plain'
+    const b = 'session-live-dispatch'
+    const c = 'session-live-appending'
+    for (const id of [a, b, c]) await seedSessionDir(projDir, id)
+    const store = new Map()
+    const entryA = { announcement: 'complete', appending: false, detachRequested: false, detach() { entryA.detached = true; store.delete(a) } }
+    const entryB = { announcement: 'dispatching', appending: false, detachRequested: false, detach() { throw new Error('must not detach while dispatching') } }
+    const entryC = { announcement: 'complete', appending: true, detachRequested: false, detach() { throw new Error('must not detach while appending') } }
+    store.set(a, entryA); store.set(b, entryB); store.set(c, entryC)
+    env.services.set('sessions', { store })
+    env.services.set('sessionPersistence', { root: sessionsDir, async flush() {}, async list() { return [{ header: { id: a } }, { header: { id: b } }, { header: { id: c } }] } })
+    try {
+      const r = await env.post(PURGE, { sessionIds: [a, b, c] })
+      check('R4 batch removes all three log directories', r.status === 200 && !existsSync(join(projDir, a)) && !existsSync(join(projDir, b)) && !existsSync(join(projDir, c)), JSON.stringify(r.payload))
+      check('R4 detaches an idle entry immediately', entryA.detached === true && !store.has(a))
+      check('R4 defers dispatching/appending entries via detachRequested', entryB.detachRequested === true && entryC.detachRequested === true && store.get(b) === entryB && store.get(c) === entryC)
+    } finally {
+      await rm(home, { recursive: true, force: true })
+    }
+  }
+
+  // R5: late projection-cache resurrection is re-checked; upkeep uses deleteMany once.
+  {
+    const env = makeIsolatedHost()
+    const { home, sessionsDir, projDir, storages } = await makeHome('cache')
+    const dead = 'session-cache-dead'
+    const live = 'session-cache-live'
+    const orphan = 'session-cache-orphan'
+    await seedSessionDir(projDir, dead)
+    await seedSessionDir(projDir, live)
+    const projCacheDir = join(storages, 'session_projcache', 'sessions')
+    await mkdir(projCacheDir, { recursive: true })
+    await writeFile(join(projCacheDir, orphan + '.json'), 'x'.repeat(50))
+    const cacheMap = new Map([[dead, { row: 1 }], [live, { row: 2 }], [orphan, { row: 3 }]])
+    const deleted = []
+    const manyBatches = []
+    const table = {
+      keys: () => cacheMap.keys(),
+      get: (id) => cacheMap.get(id),
+      async delete(id) { deleted.push(id); return cacheMap.delete(id) },
+      async deleteMany(keys) { manyBatches.push([...keys]); let n = 0; for (const k of keys) { if (cacheMap.delete(k)) n += 1; deleted.push(k) } return n },
+    }
+    env.services.set('sessionProjectionCache', { table })
+    env.services.set('sessionPersistence', { root: sessionsDir, async flush() {}, async list() { return [{ header: { id: dead } }, { header: { id: live } }] } })
+    try {
+      const r = await env.post(PURGE, { sessionId: dead })
+      check('R5 purge removes the projection cache row', r.status === 200 && r.payload.cacheRemoved === 1 && !cacheMap.has(dead), JSON.stringify(r.payload))
+      cacheMap.set(dead, { resurrected: true })
+      await new Promise((resolveWait) => setTimeout(resolveWait, 300))
+      check('R5 delayed recheck removes a row resurrected by async dispose flush', !cacheMap.has(dead) && cacheMap.has(live), JSON.stringify([...cacheMap.keys()]))
+      const upkeep = await env.post(CACHE_UPKEEP, {})
+      check('R5 orphan cache upkeep batches via deleteMany and protects live rows', upkeep.status === 200 && upkeep.payload.removed === 1 && upkeep.payload.freedBytes === 50 && manyBatches.length === 1 && manyBatches[0].join(',') === orphan && cacheMap.has(live) && !cacheMap.has(orphan), JSON.stringify({ upkeep: upkeep.payload, manyBatches }))
+    } finally {
+      await rm(home, { recursive: true, force: true })
+    }
+  }
+
+  // R6: junction/symlink project folders protect their live Sessions; residue and links are handled safely.
+  {
+    const env = makeIsolatedHost()
+    const { home, sessionsDir, projDir, storages } = await makeHome('links')
+    const linkedId = 'session-linked-live'
+    const orphanId = 'session-orphan-link'
+    const residueId = 'session-linked-live~deleting-0123456789ab'
+    const outside = join(home, 'outside-proj')
+    await seedSessionDir(outside, linkedId)
+    await seedSessionDir(projDir, residueId)
+    const linkProj = join(sessionsDir, '--Linked--')
+    let junctionOk = true
+    try { await symlink(outside, linkProj, process.platform === 'win32' ? 'junction' : 'dir') } catch { junctionOk = false }
+    const cacheMap = new Map([[linkedId, {}], [orphanId, {}], [residueId, {}]])
+    env.services.set('sessionProjectionCache', { table: { keys: () => cacheMap.keys(), async delete(id) { return cacheMap.delete(id) } } })
+    env.services.set('sessionPersistence', { root: sessionsDir, async flush() {} })
+    const emptyReal = join(sessionsDir, '--EmptyReal--')
+    await mkdir(emptyReal, { recursive: true })
+    const emptyOutside = join(home, 'empty-outside')
+    await mkdir(emptyOutside, { recursive: true })
+    let emptyLinkOk = true
+    try { await symlink(emptyOutside, join(sessionsDir, '--EmptyLink--'), process.platform === 'win32' ? 'junction' : 'dir') } catch { emptyLinkOk = false }
+    try {
+      const r = await env.post(CACHE_UPKEEP, {})
+      const expectedRemoved = junctionOk ? 2 : 3
+      check('R6 symlinked project sessions are known (not pruned) and ~deleting- residue is not known', junctionOk && r.status === 200 && r.payload.removed === expectedRemoved && cacheMap.has(linkedId) && !cacheMap.has(orphanId) && !cacheMap.has(residueId), JSON.stringify({ junctionOk, removed: r.payload.removed, keys: [...cacheMap.keys()] }))
+      const d = await env.post(DIRECTORY_UPKEEP, {})
+      check('R6 empty project sweep removes real empty dirs but never symlinked ones', d.status === 200 && !existsSync(emptyReal) && existsSync(emptyOutside) && (!emptyLinkOk || existsSync(join(sessionsDir, '--EmptyLink--'))) && existsSync(outside), JSON.stringify(d.payload))
+    } finally {
+      await rm(home, { recursive: true, force: true })
+    }
+  }
+
+  // R7: external cache scrubbing never rewrites domain files / per-record docs / shard files, and stays atomic.
+  {
+    const env = makeIsolatedHost()
+    const { home, sessionsDir, projDir, storages } = await makeHome('scrub')
+    const dead = 'session-scrub-dead'
+    const keep = 'session-scrub-keep'
+    await seedSessionDir(projDir, dead)
+    await seedSessionDir(projDir, keep)
+    const domainFile = join(storages, 'workspace.json')
+    const shardFile = join(storages, 'dsh-context', 'overview-cache.v3', 'shard-00.json')
+    const unitGlobal = join(storages, 'myunit', 'global.json')
+    const unitRecord = join(storages, 'myunit', 'records', dead + '.json')
+    const sideCache = join(home, 'third-party-cache', 'state.json')
+    await mkdir(join(storages, 'dsh-context', 'overview-cache.v3'), { recursive: true })
+    await mkdir(join(storages, 'myunit', 'records'), { recursive: true })
+    await mkdir(join(home, 'third-party-cache'), { recursive: true })
+    await writeFile(domainFile, JSON.stringify({ unit: 'workspace', global: { archivedSessionIds: [dead] }, tables: {} }, null, 2))
+    await writeFile(shardFile, JSON.stringify({ sessions: [{ id: dead, name: 'x' }] }, null, 2))
+    await writeFile(unitGlobal, JSON.stringify({ version: 1, record: { sessionIds: [dead] } }, null, 2))
+    await writeFile(unitRecord, JSON.stringify({ version: 1, record: { sessions: [dead] } }, null, 2))
+    await writeFile(sideCache, JSON.stringify({
+      tags: [dead, 'keep-tag'],
+      sessionIds: [dead, keep],
+      bySession: { [dead]: 1, [keep]: 2 },
+      entries: [{ id: dead, title: 'dead' }, { id: keep, title: 'keep' }],
+    }, null, 2))
+    const beforeDomain = await readFile(domainFile, 'utf8')
+    const beforeShard = await readFile(shardFile, 'utf8')
+    const beforeGlobal = await readFile(unitGlobal, 'utf8')
+    const beforeRecord = await readFile(unitRecord, 'utf8')
+    env.services.set('sessionPersistence', { root: sessionsDir, async flush() {}, async list() { return [{ header: { id: dead } }, { header: { id: keep } }] } })
+    try {
+      const r = await env.post(PURGE, { sessionId: dead })
+      check('R7 purge succeeds for scrub fixture', r.status === 200 && !existsSync(join(projDir, dead)), JSON.stringify(r.payload))
+      check('R7 never rewrites storage-domain unit files behind their service', (await readFile(domainFile, 'utf8')) === beforeDomain)
+      check('R7 never rewrites per-record shard or record files', (await readFile(shardFile, 'utf8')) === beforeShard && (await readFile(unitGlobal, 'utf8')) === beforeGlobal && (await readFile(unitRecord, 'utf8')) === beforeRecord)
+      const scrubbed = JSON.parse(await readFile(sideCache, 'utf8'))
+      check('R7 scrubs session-keyed ids and record objects in side caches', scrubbed.sessionIds.join(',') === keep && Object.keys(scrubbed.bySession).join(',') === keep && scrubbed.entries.length === 1 && scrubbed.entries[0].id === keep, JSON.stringify(scrubbed))
+      check('R7 leaves bare ids in non-session arrays (tags) untouched', scrubbed.tags.length === 2 && scrubbed.tags.includes(dead), JSON.stringify(scrubbed.tags))
+      const sideFiles = await readdir(join(home, 'third-party-cache'))
+      check('R7 atomic cache write leaves no temp files behind', sideFiles.length === 1 && sideFiles[0] === 'state.json', sideFiles.join(','))
+      check('R7 reports cachesScrubbed on the purge payload', typeof r.payload.cachesScrubbed === 'number' && r.payload.cachesScrubbed >= 1, JSON.stringify(r.payload))
+    } finally {
+      await rm(home, { recursive: true, force: true })
+    }
+  }
+
+  // R8: oversized bodies are drained before responding; finished responses are not written twice.
+  {
+    const env = makeIsolatedHost()
+    env.services.set('sessionPersistence', { root: join(env.ctx.get('x') || tmpdir(), 'none') })
+    let pulls = 0
+    const response = makeResponse()
+    const request = makeRequest({
+      chunks: [Buffer.from('{"sessionId":"'), Buffer.alloc(17000, 97), Buffer.from('"}')],
+      onPull: () => { pulls += 1 },
+    })
+    await env.routes.get(PURGE).handler(request, response)
+    check('R8 oversized request body is fully drained before the 400', pulls === 3 && response.status === 400 && response.body !== '' && JSON.parse(response.body).error === 'invalid-request', JSON.stringify({ pulls, status: response.status, body: response.body }))
+
+    const ended = makeResponse()
+    ended.writableEnded = true
+    await env.routes.get(PURGE).handler(makeRequest({ body: '{}' }), ended)
+    check('R8 never writes to a response whose writableEnded is already set', ended.status === 0 && ended.body === '')
+  }
+}
 await rm(base, { recursive: true, force: true })
 
 check('the temporary DSH_HOME is cleaned up', !existsSync(base))
