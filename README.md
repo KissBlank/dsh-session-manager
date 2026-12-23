@@ -7,7 +7,7 @@
 ![会话管理控制台](assets/screenshot.png)
 
 - 包名 / Package: `@kissblank/dsh-session-manager`
-- 兼容 / Requires: `dsh >= 0.2.0-rc.1`（无版本上限；已在 0.3.0-rc.2 上实测）
+- 兼容 / Requires: `dsh >= 0.2.0-rc.1`（无版本上限；已在 0.3.0-rc.2 与 0.4.0-alpha.1 上实测）
 - 许可证 / License: 保留所有权利，个人使用免费，见 [LICENSE](LICENSE) / All rights reserved, free for personal use — see [LICENSE](LICENSE)
 
 ---
@@ -45,16 +45,16 @@
 
 ### 一次删除会删掉什么
 
-1. **停止活动**：中断该会话正在跑的轮次、结束它的后台任务，等它真正静下来（最多 3 秒）；
-2. **从所有窗口移除**：会话即时从每个窗口的列表里消失；
-3. **清掉归属与标记**：从各工作区的会话列表中摘除，并清除它的归档、置顶记录；
-4. **连带子会话**：递归找出它的所有子代理会话（含多级），一并按同样步骤处理——这些子会话的日志同样落在磁盘上，只删父会话会留下读不到的残骸。fork 出来的分支会话不算子代理，它们是独立会话，不会被连带删除；
-5. **删除日志目录**：`<DSH_HOME>/sessions/<工作区>/<会话 id>/`，父会话与每个子会话各一份；
-6. **删除投影缓存**：该会话及其子会话在 `storages/session_projcache` 下的缓存文件，以及它们遗留的逐条备份（`<会话 id>.json.bak.<时间戳>`）。
+1. **先关准入闸门**：先把该会话加入归档集合（同时通知宿主停止活动），让子代理准入、定时任务和消息投递在文件消失期间都无法再向它派发新工作——已经归档过的会话也会显式再停一次；
+2. **连带子会话**：递归找出它的所有子代理会话（含多级），一并按同样步骤处理。fork 出来的分支会话不算子代理，是独立会话，不会被连带删除；
+3. **并发停止并等空闲**：整批会话共享一个 3 秒总预算并发中断轮次与后台任务、等待空闲，再按宿主的 `detach` 协议释放内存中的会话条目（正在 announce 或 append 的条目交给宿主延后摘除），随后让宿主 `flush` 落盘写缓冲；
+4. **删除日志目录**：优先走宿主的 `sessionPersistence.reserveDeletion`（带跨进程写锁，先把目录原子改名成删除隔离目录再清理）；后端不支持时回落到一次全量扫描 + 先改名隔离再删除，避免 Windows 上「文件仍被占用」导致删一半；
+5. **清掉归属与标记（仅限删干净的成员）**：只有文件确实删掉的成员才会从各工作区摘除（用未经过滤的 `accounts()` 判断归属）并清除归档、置顶记录；删失败的成员保持归档门禁和工作区归属不动，它的投影缓存和逐条备份也保留，避免剩余日志与缓存不一致；
+6. **删除投影缓存**：删干净成员在 `storages/session_projcache` 下的缓存记录和遗留逐条备份（`<会话 id>.json.bak.<时间戳>`），并做一次延迟复查，防止宿主投影缓存的异步回写在删除之后把记录「复活」。
 
-删除前会先让宿主把写缓冲落盘并释放文件句柄，避免 Windows 上「文件仍被占用」导致删一半；真遇到删不掉的目录，接口会把它列在 `leftovers` 里而不是假装成功。子会话关系读不到时（宿主的两份会话清单互相矛盾），会回落到直接读日志目录；两份都读不到才标记 `descendantsUnresolved`，控制台会把这批算作「有文件未删净」而不是干净删除。日志目录本身读不出来时标记 `directoriesUnresolved`，同样按「有文件未删净」提示。
+真遇到删不掉的目录或残留的隔离目录，接口会把实际还留在磁盘上的路径列进 `leftovers` 而不是假装成功。子会话关系读不到时（宿主的两份会话清单互相矛盾），会回落到直接读日志目录；两份都读不到才标记 `descendantsUnresolved`，控制台会把这批算作「有文件未删净」而不是干净删除。日志目录本身读不出来时标记 `directoriesUnresolved`，同样按「有文件未删净」提示。
 
-删除后还会尽力清掉其他插件写在 `<DSH_HOME>/storages` 与 `<DSH_HOME>/<插件目录>/*.json` 里的会话引用（例如 `dsh-context` 的 overview 缓存、`dsh-claude-style` 的用量记录）；如果某个插件把缓存放在别处，那一份需要它自己刷新。
+删除后还会尽力清掉第三方插件写在浅层目录里的会话引用（`<DSH_HOME>/<插件目录>/*.json` 和 `<DSH_HOME>/storages/<子目录>/*.json`，例如 `dsh-claude-style` 的用量记录）。**宿主存储域自己的文件绝不会被绕过服务直接改写**：`storages/*.json` 域文件、`unit/tables` 或 `version/record` 信封格式的文档、以及多层目录下的逐条记录（包括 `dsh-context` 的 `overview-cache.v3/shard-*.json` 这类深度缓存）一律交给它们各自的拥有者处理。清扫只动命名里带 `session` 的键/数组和带明确 `id`/`session.id` 字段的数组元素，写入采用临时文件原子替换并在写前核对文件未被别人改动；如果某个插件把缓存放在别处，那一份需要它自己刷新。
 
 **不会删**：工作区里的代码与文件、其他会话、fork 出来的分支会话、跨会话共享的附件库、任何设置与凭据。
 
@@ -64,15 +64,16 @@
 
 - 选中项里**有正在运行的会话**时，确认弹窗会红字说明有几个正在运行，并出现复选框「**我确认强制中断这些运行中的任务**」——不勾选，红色确认按钮保持禁用；
 - 一次删除超过 **10** 个会话时，还要勾「**我已知晓无法恢复**」；
-- 确认后显示「正在停止任务 (i/n)」逐条进度，界面不会假死；
-- 单条失败不中断整批，结束后汇总失败条目；成功的条目会统一刷新侧边栏与归档数据。
+- 确认后显示「正在停止任务 (i/n)」进度，界面不会假死；进度框提供**取消**按钮，按 Esc 不会在删除途中误关控制台，键盘 Tab 焦点不会跑出弹窗；
+- 批量删除会在客户端先并发归档（最多 4 个并发），再按每批最多 100 个 id 打包发给宿主批量接口，请求全程有超时兜底（普通请求 30 秒、单删 90 秒、批量 120 秒），挂起不会把界面永久锁死；
+- 单条失败不中断整批，结束后汇总失败条目；已取消的批次只刷新实际删掉的条目，全部完成后统一刷新侧边栏与归档数据。
 
 ### 安装
 
 在插件管理器的安装入口填下面任一写法：
 
-- npm 包名：`@kissblank/dsh-session-manager`（可锁版本：`@kissblank/dsh-session-manager@1.0.10`）
-- GitHub：`github:KissBlank/dsh-session-manager`（可锁 tag：`github:KissBlank/dsh-session-manager#v1.0.10`）
+- npm 包名：`@kissblank/dsh-session-manager`（可锁版本：`@kissblank/dsh-session-manager@1.1.0`）
+- GitHub：`github:KissBlank/dsh-session-manager`（可锁 tag：`github:KissBlank/dsh-session-manager#v1.1.0`）
 - 本地：填本仓库的绝对路径
 
 1.0.0 起仓库名与 npm 包名统一为 `@kissblank/dsh-session-manager`，版本号也从 1.0.0 重新开始（更早的 0.x 版本与试验用的包名均已下线）。
@@ -81,7 +82,7 @@
 
 ### 兼容说明
 
-删除要动的是宿主自己的数据，所以本插件用到了几个宿主提供的接口：`sessions.store` 里每个条目的 `detach()`、`sessionProjectionCache.table` 的 `keys()`/`delete()`、`workspaceRegistry` 实体的 `detachSession()`/`unarchiveSession()`/`unpinSession()`、`sessionPersistence.root` 与 `flush()`、以及 `sessionQuery.listSessions()`。这些都按 `dsh 0.3.0-rc.2` 实测行为实现（0.2.x 同样可用），宿主升级后如果这些接口的形状变了，插件可能静默降级（例如缓存清扫返回 `projection-cache-unavailable`）。删目录这一步始终只依赖文件系统，不受影响。
+删除要动的是宿主自己的数据，所以本插件按「公开接口优先、私有形状降级」使用这些接口：`workspaceRegistry` 的 `archiveSession()`/`archivedSessionIds`/`pinnedSessionIds`、公开事件 `workspace/session-stop`（`ctx.parallel`）与 `workspace/session-activity`（`ctx.waterfall`）、`sessionPersistence.reserveDeletion()`/`capabilities()`/`flush()`（后端不支持删除时回落到 `sessionPersistence.root` 下的文件系统改名与删除）、`sessionQuery.listSessions()`，以及少量没有公开替代的私有字段（`sessions.store` 条目的 `detach`/`detachRequested` 协议、`sessionProjectionCache.table` 的 `keys`/`delete`/`get`、`workspace` 实体的 `accounts`/`detachSession`）。这些都按 `dsh 0.3.0-rc.2` 与 `0.4.0-alpha.1` 实测行为实现（0.2.x 可用部分同样兼容），宿主升级后如果某个内部形状变了，对应项会按结果降级报告而不是崩溃（例如缓存清扫返回 `projection-cache-unavailable`）。
 
 ### 许可
 
@@ -99,23 +100,23 @@
 
 ### What a deletion touches
 
-It stops the Session (its running turn and backend jobs, up to 3 s of settling), drops it from every window's list immediately, detaches it from each Workspace and clears its archive/pin records, follows its sub-agent Sessions to any depth and deletes those too, removes every log directory under `<DSH_HOME>/sessions/<project>/<id>/`, and deletes the projection-cache records and per-record backups (`<id>.json.bak.<stamp>`) of the whole family. A forked branch is a Session in its own right, not a sub-agent, so it is never carried away with its source.
+Deletion closes the admission gates first: every target Session is archived (with `stopActivity: true`) so sub-agent admission, schedules and message delivery cannot dispatch new work to it while its files disappear — already-archived Sessions are still stopped explicitly. It follows sub-agent Sessions to any depth (forked branches are independent Sessions and are never carried away with their source), stops the whole family concurrently against one shared 3-second settling budget, releases live entries through the Host's own deferred-detach protocol (`detachRequested` while an entry is dispatching or appending), and flushes the Host once before touching files. Logs are removed through `sessionPersistence.reserveDeletion()` (cross-process write lock plus atomic rename to quarantine residue) when the backend supports it, falling back to one root scan plus rename-then-`rm` otherwise.
 
-The Host is flushed before anything is unlinked, so Windows does not fail on a file still held open; a directory that could not be removed is reported back in `leftovers` instead of being counted as deleted. When the child lookup cannot answer — the Host's live and persisted corpora disagree about one Session — the raw persistence listing is used instead; only if both fail is the family marked `descendantsUnresolved`, and the console counts that batch as leaving files behind rather than reporting a clean sweep. A sessions root that cannot be listed is marked `directoriesUnresolved` and treated the same way. After the removal, best-effort scrubbing also drops the deleted ids from JSON caches other plugins keep under `<DSH_HOME>/storages` and `<DSH_HOME>/<plugin>/*.json`; a plugin that stores its cache elsewhere has to refresh it itself.
+Only members whose files are actually gone are detached from Workspaces (via unfiltered `accounts()`), unarchived/unpinned and purged from the projection cache and per-record backups (`<id>.json.bak.<stamp>`), followed by a delayed projection-cache recheck so a late cache write cannot resurrect a deleted row. A member that failed to delete stays archived and gated, and keeps its projection cache consistent with its remaining files; actual remaining paths (including quarantine residue left after a failed `rm`) are listed in `leftovers` instead of being counted as clean. When the child lookup cannot answer — the Host's live and persisted corpora disagree about one Session — the raw persistence listing is used instead; only if both fail is the family marked `descendantsUnresolved`, and the console counts that batch as leaving files behind. A sessions root that cannot be listed is marked `directoriesUnresolved` and treated the same way. After removal, best-effort scrubbing only touches shallow third-party caches (`<DSH_HOME>/<plugin>/*.json` and `<DSH_HOME>/storages/<subdir>/*.json`) via temp+rename writes after re-checking mtime/size; Host-owned storage-domain files (`storages/*.json`, `{unit,global|tables}` / `{version,record}` envelopes) and deeper per-record or shard files (such as `dsh-context` overview shards) are never rewritten behind their owning service.
 
 Workspace files, other Sessions, forked branches, the shared attachment store, settings and credentials are **not** touched. There is no trash: deletion is final, and stale ids left in Host-owned `workspace.json.bak-*` backups or in the live archive/pin sets can be scrubbed from the same `⋯` menu.
 
 ### Guards
 
-If any selected Session is running, the dialog says how many, and its red confirm button stays disabled until you tick “I understand these running tasks will be interrupted”. More than 10 selections additionally require “I understand this cannot be undone”. Progress is reported per Session (“Stopping tasks (i/n)”), failures are collected instead of aborting the batch, and the sidebar refreshes once at the end.
+If any selected Session is running, the dialog says how many, and its red confirm button stays disabled until you tick “I understand these running tasks will be interrupted”. More than 10 selections additionally require “I understand this cannot be undone”. The progress dialog reports (“Stopping tasks (i/n)”) and includes a **Cancel** button; Esc will not close the console mid-purge and Tab focus is trapped inside the dialog. The client archives concurrently (up to 4 at a time) and sends batched `sessionIds` requests (up to 100 ids each) with timeouts on every fetch (30 s general, 90 s single purge, 120 s batch). Failures are collected instead of aborting the batch, a cancelled batch still refreshes the Host's Session list once, and the sidebar refreshes at the end.
 
 ### Install
 
-Install through the plugin manager with any of these specs: `@kissblank/dsh-session-manager` (pin with `@1.0.10`), `github:KissBlank/dsh-session-manager` (pin with `#v1.0.10`), or a local absolute path. Then **restart the DSH desktop app** — a page reload is not enough, because the Host decides which plugins the browser loads when it starts. Afterwards, while working on this repository, UI changes come alive on a page reload and Host-side changes need a restart.
+Install through the plugin manager with any of these specs: `@kissblank/dsh-session-manager` (pin with `@1.1.0`), `github:KissBlank/dsh-session-manager` (pin with `#v1.1.0`), or a local absolute path. Then **restart the DSH desktop app** — a page reload is not enough, because the Host decides which plugins the browser loads when it starts. Afterwards, while working on this repository, UI changes come alive on a page reload and Host-side changes need a restart.
 
 ### Compatibility
 
-Deleting touches the Host's own data, so this plugin reads a few interfaces the Host exposes: `detach()` on each `sessions.store` entry, `keys()`/`delete()` on `sessionProjectionCache.table`, `detachSession()`/`unarchiveSession()`/`unpinSession()` on a `workspaceRegistry` entity, `sessionPersistence.root` and `flush()`, and `sessionQuery.listSessions()`. All of it is implemented against `dsh 0.3.0-rc.2` as measured (0.2.x works too); if a later Host changes those shapes the plugin degrades instead of crashing (a cache sweep reports `projection-cache-unavailable`). Removing directories only relies on the filesystem and is unaffected.
+Deleting touches the Host's own data, so this plugin prefers public interfaces and only falls back to internal shapes when there is no public equivalent: `workspaceRegistry.archiveSession()`/`archivedSessionIds`/`pinnedSessionIds`, the public `workspace/session-stop` (`ctx.parallel`) and `workspace/session-activity` (`ctx.waterfall`) events, `sessionPersistence.reserveDeletion()`/`capabilities()`/`flush()` (with `sessionPersistence.root` filesystem fallback when deletion is unsupported), `sessionQuery.listSessions()`, plus the internals without public alternatives (`detach`/`detachRequested` on `sessions.store` entries, `keys`/`delete`/`get` on `sessionProjectionCache.table`, `accounts`/`detachSession` on Workspace entities). All of it is implemented against `dsh 0.3.0-rc.2` and `0.4.0-alpha.1` as measured (0.2.x works for the supported surface too); if a later Host changes an internal shape, the plugin degrades instead of crashing (a cache sweep reports `projection-cache-unavailable`).
 
 ### License
 

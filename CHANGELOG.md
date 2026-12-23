@@ -2,7 +2,37 @@
 
 本文件记录每个版本的改动。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
-> 目前支持 `dsh >= 0.2.0-rc.1`，**不设版本上限**（见 `package.json` 的 `engines`），已在 `0.3.0-rc.2` 上实测。依赖宿主内部形状的地方与发版流程见 `RELEASE.md`，DSH 升级后请先跑冒烟测试。
+> 目前支持 `dsh >= 0.2.0-rc.1`，**不设版本上限**（见 `package.json` 的 `engines`），已在 `0.3.0-rc.2` 与 `0.4.0-alpha.1` 上实测。依赖宿主内部形状的地方与发版流程见 `RELEASE.md`，DSH 升级后请先跑冒烟测试。
+
+## [1.1.0] - 2026-12-24
+
+### 变更（安全与正确性）
+
+- **先关准入闸门再删文件**：purge 先对每个成员调用 `workspaceRegistry.archiveSession(id, { stopActivity: true })` 并显式广播 `workspace/session-stop`，再停活动、等空闲和释放内存条目，杜绝边删边被调度/子代理准入重新拉起的窗口期。
+- **删干净的成员才摘除归属与缓存**：目录删除失败或留下隔离残留的成员保持归档门禁、工作区归属、投影缓存和逐条备份不动，并把真实残留路径放进 `leftovers`；只有删干净的成员才 `detachSession`（改用未过滤的 `accounts()` 判断归属）、解除归档/置顶并清投影缓存。
+- **遵循 `reserveDeletion` 与 `detach` 协议**：日志目录优先走 `sessionPersistence.reserveDeletion()`（`SessionAlreadyOwnedError` 释放锁后再重试，绝不持锁等待），不支持时一次全量扫描后先原子改名为隔离目录再 `rm`；释放 live session 时按 `store.enter()` 的规则在 dispatching/appending 期间只置 `detachRequested`；投影缓存删除后做延迟复查，防止宿主 `session/disposed` 异步 `table.put` 把记录复活。
+- **批量 purge 串行化与整批只扫一次**：新增 `{ sessionIds: [...] }`（单批最多 100 个）批量接口与模块级串行队列，子会话枚举、`removeRecordBackups` 全目录扫描和 `flush` 每批只做一次；每个成员独立的 idle 等待共享同一个截止时间。
+- **绝不绕过存储服务覆写文件**：外部缓存清扫不再碰 `storages/*.json` 域文件、per-record 目录与 storage-domain 信封文档，只处理浅层第三方缓存里命名带 `session` 的键/数组和显式 `id`/`session.id` 元素；写入全部改为临时文件 + `rename` 原子替换并复核 mtime/size。
+- **目录与符号链接安全**：项目目录枚举和已知会话集合排除 `~deleting-` 删除残留，项目目录支持符号链接/junction 识别，但空目录清扫绝不删符号链接。
+- **缓存清理支持批量删除**：`pruneOrphanProjections` 优先用 `KvTable.deleteMany` 一次提交。
+- **HTTP 细节**：超限请求体会先排空再返回 400；响应前检查 `writableEnded`/`destroyed`；路由注册合并为循环。
+
+### 变更（客户端健壮性与交互）
+
+- **批量删除协议升级**：客户端先以最多 4 路并发调用 `uiWorkspace.archiveSession`，再按每 100 个 id 分块 POST `sessionIds`；单块 HTTP 失败只把该块记为失败并继续后续块，取消时立即中止后续请求。
+- **超时与取消**：所有 `fetch` 统一带超时（普通请求 30s、单删 90s、批量 120s），超时映射到本地化 `error.timeout`；进度弹窗新增**取消**按钮、Tab 焦点在按钮间循环且运行中按 Esc 不会误关控制台。
+- **防重入与竞态**：`upkeep` 改用 ref 同步锁防止连点并发；`inventory` 用请求序号防止旧响应覆盖新数据并补齐卸载清理；单删与批删共用同步 `running` 锁。
+- **订阅与 Hook 正确性**：`useStore` 优先走 `React.useSyncExternalStore`；`ConsolePage` 改用窄选择器 + 自定义相等函数订阅，未变化的行复用引用；`closingHook` 改为无条件调用 Hook 避免规则违反；`OVERLAY` 的 `label` 改为本地化文案。
+
+### 测试
+
+- 宿主冒烟扩到 112 项（新增 R1–R8 回归：归档门禁顺序与失败成员保留、SessionAlreadyOwnedError 释放后重试与 capabilities 回退、共享 idle 截止时间、entry detachRequested 延迟摘除、投影缓存延迟复查、符号链接与删除残留保护、存储域/信封保护与原子写、超限排空与 writableEnded）。
+- 客户端冒烟扩到 147 项（新增 C1–C9 回归并加 `beforeExit` 防静默提前退出兜底），两套冒烟合计 259 项全部通过。
+- 另在 DSH `0.4.0-alpha.1` 上用独立临时实例跑过真实数据端到端验证（混合批删、预归档成员清理、三项维护、缓存未复活与 HTTP 鉴权围栏）。
+
+### 文档
+
+- README 顶部截图换成当前整页「会话管理」面板实拍图（替换旧的浮层时代截图）。
 
 ## [1.0.10] - 2026-12-14
 
